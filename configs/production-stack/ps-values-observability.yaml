@@ -1,0 +1,47 @@
+# production-stack: observability overlay — apply ON TOP of the base file:
+#   helm upgrade vllm ./helm \
+#     -f ps-values-cpu-base.yaml -f ps-values-observability.yaml
+# Follows the chart's CURRENT built-in path (helm/README.md "Observability");
+# the standalone observability/ folder is deprecated upstream.
+
+servingEngineSpec:
+  serviceMonitor:
+    enabled: true
+
+routerSpec:
+  serviceMonitor:
+    enabled: true
+
+grafanaDashboards:
+  enabled: true                   # dashboards as ConfigMaps; Grafana sidecar auto-loads
+
+kube-prometheus-stack:
+  enabled: true
+  # Trimmed for a ~10GB node. Parent chart pre-wires serviceMonitorSelector to
+  # app.kubernetes.io/part-of=vllm-stack, so Prometheus scrapes ONLY the vLLM
+  # engine + router — k8s/node dashboards staying empty is expected.
+  alertmanager:
+    enabled: false
+  nodeExporter:
+    enabled: false
+  kubeStateMetrics:
+    enabled: false
+  defaultRules:
+    create: false
+  prometheus:
+    prometheusSpec:
+      retention: 2d
+      resources:
+        requests:
+          cpu: 100m
+          memory: 300Mi
+        limits:
+          memory: 700Mi
+  grafana:
+    # Default admin credentials: admin / prom-operator
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 300Mi

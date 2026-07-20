@@ -1,0 +1,56 @@
+# production-stack: CPU-mode values for a local kind cluster (no GPU).
+# Adapted from the official CPU reference in the Terraform EKS module;
+# engine image switched to the current official CPU channel on Docker Hub.
+# Probe budgets widened for laptop-class cold starts; engine memory limit
+# sized for fp32 weights + runtime + compile peak + 1GiB CPU KV cache.
+
+servingEngineSpec:
+  runtimeClassName: ""
+  startupProbe:                   # official CPU reference uses the same numbers
+    initialDelaySeconds: 60
+    periodSeconds: 30
+    failureThreshold: 120
+    httpGet:
+      path: /health
+      port: 8000
+  modelSpec:
+  - name: "opt125m-cpu"
+    repository: "vllm/vllm-openai-cpu"
+    tag: "v0.25.1-x86_64"         # official CPU image (Docker Hub); AVX2-capable since 0.17.0
+    modelURL: "facebook/opt-125m"
+
+    replicaCount: 2               # 2 backends so round-robin / session affinity is observable
+
+    requestCPU: 2
+    requestMemory: "1Gi"
+    requestGPU: 0                 # chart omits nvidia.com/gpu entirely when 0
+    limitCPU: 4
+    limitMemory: "4Gi"            # 3Gi proved too tight: child OOM at KV-cache allocation
+
+    shmSize: "1Gi"                # chart default is a 20Gi memory-backed emptyDir
+
+    vllmConfig:
+      maxModelLen: 2048
+      dtype: "float32"            # safest under the AVX2 "limited features" tier
+    env:
+      - name: VLLM_CPU_KVCACHE_SPACE      # GiB of RAM for KV cache (image default: 4)
+        value: "1"
+      - name: VLLM_CPU_OMP_THREADS_BIND
+        value: "0-3"
+
+routerSpec:
+  routingLogic: "roundrobin"
+  startupProbe:                   # default 5s+5sx3=20s budget vs a 5.4GB Python image
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    failureThreshold: 60
+    httpGet:
+      path: /health
+      port: 8000
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
