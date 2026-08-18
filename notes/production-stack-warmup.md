@@ -49,26 +49,137 @@ kube-prometheus-stack subchart).
 
 ## Measured evidence
 
-- **Round-robin:** 6 consecutive requests alternate strictly A-B-A-B-A-B between the
-  two engine pod IPs. Routing decision `process time ≈ 0.0003–0.0005s`
-  (first decision 2.1–14ms including ring/connection warm-up).
-- **Session affinity:** with `routingLogic=session, sessionKey=x-user-id`, the log's
-  `session id` field switches from `None` to the header value; 5/5 requests per
-  session land on one backend. Across 8 distinct session keys, both backends receive
-  traffic (e.g. alice/bob/eve → backend A; dave/frank/grace/henry → backend B).
-  Takeaway: **per-session consistency ≠ cross-session balance** — two keys hashing
-  to the same ring node is correct behavior.
-- **Scrape chain:** ServiceMonitors ×2 → Prometheus `/targets` 3/3 UP
-  (2 engines + router) → Grafana vLLM dashboard renders live histograms.
-  Latency histogram buckets sum exactly to the traffic sent (60/60).
-- **Warm-up effect:** first request after an engine (re)start ≈ 11–20s (compile
-  path), subsequent ≈ 1s. Visible as a lone 20s-bucket outlier in the TTFT
-  histogram. Rule for benchmark phases: always send warm-up traffic first, or TTFT
-  distributions are polluted.
-- **Memory footprint** (`free -h` "used", 9.7Gi total): core stack
-  (router + 2 CPU engines, no monitoring) ≈ 8.4Gi; full stack with trimmed
-  kube-prometheus-stack ≈ 9.0Gi (available ~0.7Gi — expect swap under load; relief
-  valve: temporarily scale engines/Grafana down).
+All numbers below were captured on the single-node kind cluster described in
+Scope. Absolute latencies are CPU-inference figures on contended laptop cores —
+treat them as relative signals, not performance claims. Raw log excerpts
+below are abridged: date prefixes, epoch fields and logger suffixes are
+elided and request ids truncated — time-of-day, `session id`, target and
+`process time` fields are verbatim. Pod IPs differ across excerpts because
+pods were rebuilt between captures; the discovery/scrape chain re-resolved
+targets automatically each time.
+
+### Round-robin (control fingerprint)
+
+- Setup: `routingLogic=roundrobin`, 2 engine replicas; 6 sequential
+  `POST /v1/completions` from a single client (spacing ≈1s, set by CPU
+  inference latency itself).
+- Observation (router log, `Routing request ... to http://<ip>:8000`): targets
+  alternate strictly A-B-A-B-A-B between the two engine pod IPs — three full
+  cycles, zero deviation. The `session id` field reads `None` on every line
+  (no session key configured); that field is the flip-bit the affinity
+  experiment later watches.
+- Routing-decision overhead (`process time` on the same log line): first
+  decision 2.1ms (connection warm-up), then a stable ≈0.3ms. This is the
+  in-process Python data-plane figure for the platform comparison table.
+
+Raw router-log excerpt (engine pods held `10.244.0.9` / `10.244.0.8` at capture
+time). The two self-scrape lines 15s apart are the router's own metrics loop —
+independent of Prometheus; the 11s gap before the second routed request is the
+warm-up effect described below:
+
+```
+[01:17:57,094] Scraping metrics from 2 serving engine(s)
+[01:18:12,112] Scraping metrics from 2 serving engine(s)
+[01:18:25,623] Routing request 96ff881c… with session id None to http://10.244.0.9:8000, process time = 0.0021
+[01:18:36,703] Routing request f3ae658f… with session id None to http://10.244.0.8:8000, process time = 0.0004
+[01:18:37,442] Routing request df995491… with session id None to http://10.244.0.9:8000, process time = 0.0003
+[01:18:38,255] Routing request afcf61d3… with session id None to http://10.244.0.8:8000, process time = 0.0003
+[01:18:38,996] Routing request 82eeea04… with session id None to http://10.244.0.9:8000, process time = 0.0003
+[01:18:39,918] Routing request 56628bd4… with session id None to http://10.244.0.8:8000, process time = 0.0003
+```
+
+### Session affinity (consistent hash ring)
+
+- Setup: `--set routerSpec.routingLogic=session --set routerSpec.sessionKey=x-user-id`,
+  2 engine replicas (backend A / backend B); 5 requests per session key, then a
+  scatter round with 6 additional keys (8 distinct keys total).
+- Stickiness: the `session id` field switches from `None` to the raw header
+  value; alice lands 5/5 on backend A and bob lands 5/5 on backend A — zero
+  intra-session migration.
+- Distribution: across the 8 keys both backends receive traffic —
+  alice/bob/eve → backend A; dave/frank/grace/henry → backend B (one key
+  clipped from the log tail window). Two keys hashing to the same ring node
+  (alice + bob) is correct consistent-hashing behavior, not a defect.
+- Reading: **per-session consistency ≠ cross-session balance.** The ring
+  guarantees stability per key (and minimal remapping when the backend set
+  changes) — it does not promise uniform spread over a small key population.
+- Overhead: first decision 14ms (includes hash-ring initialization), then
+  0.3–0.5ms — same order of magnitude as round-robin.
+
+Raw excerpts — stickiness (9 of the 10 requests landed inside the captured tail
+window) and the scatter round (5 of 6 additional keys captured; one scrolled
+past). Backend A = `10.244.0.20`, backend B = `10.244.0.21` at capture time;
+the two ~11–14ms first decisions are cold-path re-warms after idle:
+
+```
+[07:16:43,387] Routing request 859b2bc5… with session id alice to http://10.244.0.20:8000, process time = 0.0140
+[07:16:43,652] Routing request f12b0618… with session id alice to http://10.244.0.20:8000, process time = 0.0003
+[07:16:43,827] Routing request 94d1ebdf… with session id alice to http://10.244.0.20:8000, process time = 0.0003
+[07:16:44,014] Routing request 1532fd1e… with session id alice to http://10.244.0.20:8000, process time = 0.0003
+[07:16:44,374] Routing request d95f9c79… with session id bob to http://10.244.0.20:8000, process time = 0.0004
+[07:16:44,648] Routing request 652ebdf4… with session id bob to http://10.244.0.20:8000, process time = 0.0004
+[07:16:45,033] Routing request a790807d… with session id bob to http://10.244.0.20:8000, process time = 0.0004
+[07:16:45,481] Routing request 54615567… with session id bob to http://10.244.0.20:8000, process time = 0.0005
+[07:16:45,827] Routing request 11183c5d… with session id bob to http://10.244.0.20:8000, process time = 0.0005
+```
+
+```
+[07:28:47,623] Routing request 732d07e4… with session id dave to http://10.244.0.21:8000, process time = 0.0113
+[07:28:47,852] Routing request ef6f2210… with session id eve to http://10.244.0.20:8000, process time = 0.0003
+[07:28:48,128] Routing request b23470c7… with session id frank to http://10.244.0.21:8000, process time = 0.0003
+[07:28:49,086] Routing request 670dbcc4… with session id grace to http://10.244.0.21:8000, process time = 0.0003
+[07:28:49,340] Routing request 11ed7956… with session id henry to http://10.244.0.21:8000, process time = 0.0003
+```
+
+### Scrape chain (metrics path, verified level by level)
+
+- Object level: `kubectl get servicemonitors` lists the two relevant SMs
+  (`vllm-engine-servicemonitor`, `vllm-router-servicemonitor`) plus ~10 inert
+  kps component SMs (coredns/kubelet/apiserver/…) that exist but are never
+  scraped — the pre-wired `serviceMonitorSelector`
+  (`app.kubernetes.io/part-of=vllm-stack`) selects only the vLLM pair.
+- Target level: Prometheus `/api/v1/targets` reports exactly 3 active targets,
+  all `up` — two engine pods and the router, each scraped on `:8000/metrics`.
+- Panel level (Grafana vLLM dashboard, fed 60 requests at 1 req/2s,
+  `max_tokens=8`): request-latency histogram buckets 34 + 25 + 1 and TTFT
+  histogram buckets 36 + 15 + 6 + 2 + 1 — **both sum exactly to 60**; every
+  request sent is accounted for end-to-end through the pipeline.
+- Series behavior: after the kill-proof pod replacement, "Running Requests"
+  shows two series for the same logical engine — metric series follow the
+  `instance` label, so pod churn starts new series instead of continuing old
+  ones. Directly relevant to reading replica-count/autoscaling graphs later.
+- Known blemishes: the "Average ITL" panel shows No data while TTFT populates
+  (suspected dashboard/metric-name drift vs. the current vLLM — friction #10);
+  GPU/KV panels are empty on the CPU backend (expected).
+
+Raw target query (`/api/v1/targets`, reduced to `health | job | scrapeUrl`):
+
+```
+3 active targets
+  up | vllm-opt125m-cpu-engine-service | http://10.244.0.5:8000/metrics
+  up | vllm-opt125m-cpu-engine-service | http://10.244.0.6:8000/metrics
+  up | vllm-router-service | http://10.244.0.7:8000/metrics
+```
+
+### Warm-up effect (benchmark hygiene)
+
+- First request after an engine (re)start: ≈11–20s; steady-state requests: ≈1s
+  (CPU inference). The lone 20.0-second bucket in *both* histograms above is
+  that single post-restart request made visible in the data.
+- Rule for load-test phases: always send warm-up traffic before measuring, or
+  one cold request will dominate the TTFT tail.
+
+### Memory footprint (`free -h` "used"; 9.7Gi total)
+
+- Cluster idle baseline ≈1.2Gi (kind base ≈0.7Gi over WSL idle).
+- Core stack (router + 2 CPU engines, no monitoring) ≈8.4Gi — engines settle
+  at ≈2.5–3Gi each under the 4Gi limit, router ≈1Gi.
+- Full stack (+ trimmed kube-prometheus-stack) ≈9.0Gi; available ≈0.7Gi with
+  swap engaged (~0.25Gi).
+- Observed failure mode near available ≈0.75Gi: Grafana query starvation,
+  cascading pod restarts, dropped port-forward tunnels. Relief valves that
+  worked: scale Grafana to 0 during heavy phases (Prometheus keeps recording)
+  and run a single engine replica outside multi-backend experiments.
 
 ## Incident log (symptom → root cause → fix → rule)
 
